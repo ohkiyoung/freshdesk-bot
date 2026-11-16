@@ -369,34 +369,45 @@ def summarize_new_ticket(subject, description, priority, status):
         return None
 
 
-def send_telegram(message, button_url=None):
+def send_telegram(message, button_url=None, ticket_id=None):
+    """알림 발송. ticket_id가 있으면 [타임라인]/[전체] 버튼, button_url이 있으면 [티켓 열기] 버튼을 붙임."""
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
+    rows = []
+    if ticket_id:
+        rows.append([
+            {"text": "🕘 타임라인", "callback_data": f"t:{ticket_id}"},
+            {"text": "📜 전체", "callback_data": f"a:{ticket_id}"},
+        ])
     if button_url:
-        payload["reply_markup"] = {
-            "inline_keyboard": [[{"text": "🔗 티켓 열기", "url": button_url}]]
-        }
+        rows.append([{"text": "🔗 티켓 열기", "url": button_url}])
+    if rows:
+        payload["reply_markup"] = {"inline_keyboard": rows}
     res = requests.post(
         f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
         json=payload,
         timeout=10,
     )
     ok = res.json().get("ok", False)
-    if not ok and button_url:
-        # 버튼 전송 실패 시 링크를 본문에 넣어 재시도 (알림 누락 방지)
-        log(f"[텔레그램] 버튼 전송 실패, 텍스트 링크로 재시도: {res.text[:150]}")
+    if not ok and rows:
+        # 버튼 전송 실패 시 버튼 없이 재시도 (알림 누락 방지)
+        log(f"[텔레그램] 버튼 전송 실패, 버튼 없이 재시도: {res.text[:150]}")
+        text = f"{message}\n\n🔗 {button_url}" if button_url else message
         res = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": f"{message}\n\n🔗 {button_url}"},
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
             timeout=10,
         )
         ok = res.json().get("ok", False)
     return ok
 
 
-def send_telegram_to(chat_id, message):
+def send_telegram_to(chat_id, message, reply_to=None):
+    payload = {"chat_id": chat_id, "text": message}
+    if reply_to:
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     res = requests.post(
         f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-        json={"chat_id": chat_id, "text": message},
+        json=payload,
         timeout=10,
     )
     return res.json().get("ok", False)
@@ -641,15 +652,15 @@ def ago_text(t):
     return f"{hours}시간 전" if hours >= 1 else "방금 전"
 
 
-def send_long(chat_id, text, limit=3800):
+def send_long(chat_id, text, limit=3800, reply_to=None):
     chunk = ""
     for line in text.split("\n"):
         if chunk and len(chunk) + len(line) + 1 > limit:
-            send_telegram_to(chat_id, chunk.rstrip())
+            send_telegram_to(chat_id, chunk.rstrip(), reply_to)
             chunk = ""
         chunk += line + "\n"
     if chunk.strip():
-        send_telegram_to(chat_id, chunk.rstrip())
+        send_telegram_to(chat_id, chunk.rstrip(), reply_to)
 
 
 RECENT_COUNT = 10
@@ -749,19 +760,22 @@ def build_full_view(all_entries, ticket_id):
     return body, current, failed
 
 
-def run_timeline(chat_id, ticket_id, mode="recent"):
+def run_timeline(chat_id, ticket_id, mode="recent", reply_to=None):
+    def say(m):
+        send_telegram_to(chat_id, m, reply_to)
+
     try:
         r = fd_get(f"tickets/{ticket_id}")
         if r.status_code == 404:
-            send_telegram_to(chat_id, f"티켓 #{ticket_id}을(를) 찾을 수 없어요. 번호를 확인해 주세요.")
+            say(f"티켓 #{ticket_id}을(를) 찾을 수 없어요. 번호를 확인해 주세요.")
             return
         if r.status_code != 200:
-            send_telegram_to(chat_id, f"Freshdesk 조회에 실패했어요. (코드 {r.status_code})")
+            say(f"Freshdesk 조회에 실패했어요. (코드 {r.status_code})")
             return
         ticket = r.json()
         convs, err = fetch_conversations(ticket_id)
         if err:
-            send_telegram_to(chat_id, f"대화 내역 조회에 실패했어요. (코드 {err})")
+            say(f"대화 내역 조회에 실패했어요. (코드 {err})")
             return
 
         all_entries = build_timeline_entries(ticket, convs, {}, [10])
@@ -797,11 +811,11 @@ def run_timeline(chat_id, ticket_id, mode="recent"):
         tail = ["", "📌 현재 상황", current or "-"]
         if compress:
             tail += ["", f"전체 대화는 /a {ticket_id}"]
-        send_long(chat_id, "\n".join(head + body + tail))
+        send_long(chat_id, "\n".join(head + body + tail), reply_to=reply_to)
     except Exception as ex:
         log(f"[타임라인] 오류: {ex}")
         try:
-            send_telegram_to(chat_id, "타임라인 생성 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.")
+            say("타임라인 생성 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.")
         except Exception:
             pass
 
@@ -825,10 +839,55 @@ def handle_timeline_command(chat_id, text, mode="recent"):
     threading.Thread(target=run_timeline, args=(chat_id, ticket_id, mode), daemon=True).start()
 
 
+_recent_requests = {}   # (chat_id, ticket_id, mode) -> 마지막 요청 시각 (버튼 연타 방지)
+
+
+def answer_callback(cq_id, text=""):
+    """버튼 누른 직후 로딩 표시를 멈추고, 짧은 안내(토스트)를 보여줌"""
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+            json={"callback_query_id": cq_id, "text": text},
+            timeout=5,
+        )
+    except Exception as ex:
+        log(f"[텔레그램] answerCallbackQuery 실패: {ex}")
+
+
+def handle_callback(cq):
+    cq_id = cq.get("id")
+    m = re.match(r"^(t|a):(\d{3,})$", cq.get("data") or "")
+    msg = cq.get("message") or {}
+    chat_id = str((msg.get("chat") or {}).get("id", ""))
+    if not m or not chat_id:
+        answer_callback(cq_id)
+        return
+    mode = "all" if m.group(1) == "a" else "recent"
+    ticket_id = m.group(2)
+    if not is_allowed_chat(chat_id):
+        answer_callback(cq_id, "이 채팅에서는 사용할 수 없어요.")
+        return
+    now = time_module.time()
+    for k in [k for k, v in _recent_requests.items() if now - v > 300]:
+        _recent_requests.pop(k, None)
+    key = (chat_id, ticket_id, mode)
+    if now - _recent_requests.get(key, 0) < 60:
+        answer_callback(cq_id, "이미 정리 중이에요. 잠시만 기다려 주세요.")
+        return
+    _recent_requests[key] = now
+    answer_callback(cq_id, "정리 중이에요. 잠시 후 답글로 올라와요.")
+    reply_to = msg.get("message_id")
+    send_telegram_to(chat_id, f"⏳ #{ticket_id} {'전체 ' if mode == 'all' else ''}타임라인 정리 중...", reply_to)
+    threading.Thread(target=run_timeline, args=(chat_id, ticket_id, mode, reply_to), daemon=True).start()
+
+
 @app.route("/webhook/telegram", methods=["POST"])
 def telegram_webhook():
     try:
         data = request.json or {}
+        if data.get("callback_query"):  # 알림 아래 [타임라인]/[전체] 버튼 클릭
+            handle_callback(data["callback_query"])
+            return jsonify({"status": "ok"}), 200
         # 그룹/1:1은 "message", 채널은 "channel_post"로 들어옴
         message = data.get("message") or data.get("channel_post") or {}
         chat_id = str(message.get("chat", {}).get("id", ""))
@@ -924,7 +983,7 @@ def freshdesk_webhook():
             mode = "raw"
 
         log(f"텔레그램 발송 모드: {mode}")
-        ok = send_telegram(message, ticket_url)
+        ok = send_telegram(message, ticket_url, ticket_id)
         log(f"텔레그램 발송 결과: {'성공' if ok else '실패'}")
         return jsonify({"status": "ok" if ok else "telegram_failed", "mode": mode}), 200
 
@@ -969,7 +1028,7 @@ def freshdesk_create_webhook():
             mode = "raw"
 
         log(f"신규 티켓 발송 모드: {mode}")
-        ok = send_telegram(message, ticket_url)
+        ok = send_telegram(message, ticket_url, ticket_id)
         log(f"텔레그램 발송 결과: {'성공' if ok else '실패'}")
         return jsonify({"status": "ok" if ok else "telegram_failed", "mode": mode}), 200
 
